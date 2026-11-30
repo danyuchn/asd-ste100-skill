@@ -2052,6 +2052,16 @@ def lint(text, filename="<stdin>"):
             is_fence, fence = _fence_step(fence, fence_line)
             if fence is not None and not was_open:
                 fence_item_indent = _fence_item_indent(fence_line, raw_line, fence, list_indent)
+                if fence_line != raw_line:
+                    # The fence line is skipped below, so open its list item here:
+                    # the text after the fence is in that item, not indented code.
+                    marker_indent = _indent_width(_strip_quotes(raw_line.expandtabs(4), fence[1])[1])
+                    if list_indent and marker_indent >= list_indent:
+                        list_stack.append(list_indent)
+                    else:
+                        while list_stack and list_stack[-1] >= fence_item_indent:
+                            list_stack.pop()
+                    list_indent, list_depth = fence_item_indent, fence[1]
         after_blank = not unquoted.strip()  # the line before is blank or a quote marker only
         # A paragraph is open after a line of text that no other block takes.
         # The paragraph state reads the line after its quote prefix, so a line with only
@@ -2598,7 +2608,9 @@ def selftest():
     # a fence in a list item ends where the item ends (#74)
     for text, lines_ in (("- ```\n  code\n- next; item\n\nProse; here.\n", [3, 5]),
                          ("- item\n\n  ```\n  code\n- next; item\n\nProse; here.\n", [5, 7]),
-                         ("1. ```\n   a; b\n   ```\n\nProse; here.\n", [5])):
+                         ("1. ```\n   a; b\n   ```\n\nProse; here.\n", [5]),
+                         # the text after the fence is in the item, not indented code
+                         ("10. ```\n    code\n    ```\n    after; y\n", [4])):
         findings, _ = lint(text)
         assert [(f["rule"], f["line"]) for f in findings] == [("semicolon", n) for n in lines_], (text, findings)
     # a file name with an upper-case extension is no verb (#79)
