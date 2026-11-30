@@ -2057,10 +2057,12 @@ def lint(text, filename="<stdin>"):
                                      and _strip_quotes(raw_line.expandtabs(4))[0] == paragraph_depth)
                 fence_line = _line_for_opening_fence(raw_line, in_open_paragraph, list_indent)
             was_open = fence is not None
-            if (not was_open and in_open_paragraph and fence_line == raw_line
-                    and _indent_width(_strip_quotes(fence_line.expandtabs(4))[1]) >= list_indent + 4):
-                # Indented four columns past the item content, a fence line is
-                # paragraph text, maybe the end of a code span ("2. ```" before it).
+            fence_depth, fence_rest = _strip_quotes(fence_line.expandtabs(4))
+            if (not was_open and fence_line == raw_line
+                    and _indent_width(fence_rest) >= (list_indent if fence_depth == list_depth else 0) + 4):
+                # Four columns past the item content, a fence line is no fence: it is
+                # indented code, or paragraph text that may end a code span ("2. ```"
+                # before it).
                 is_fence = False
             else:
                 is_fence, fence = _fence_step(fence, fence_line)
@@ -2654,7 +2656,10 @@ def selftest():
                          # a fence after the quote that held the list is at the top level
                          ("> - Text; here.\n   ~~~\n> a; b\na; b\n", [1]),
                          # a deeper quote line is no lazy line, so it ends the list
-                         ("- Text; here.\n> `\n  ~~~\n2. `x;`\n", [1])):
+                         ("- Text; here.\n> `\n  ~~~\n2. `x;`\n", [1]),
+                         # a fence line four columns past the item content is indented code
+                         ("-     x\n      ```\n  y;\n  still;\n", [3, 4]),
+                         ("- foo\n\n      ```\n  e;\n", [4])):
         findings, _ = lint(text)
         assert [(f["rule"], f["line"]) for f in findings] == [("semicolon", n) for n in lines_], (text, findings)
     # a file name with an upper-case extension is no verb (#79)
