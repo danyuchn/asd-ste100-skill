@@ -203,19 +203,26 @@ def _mask_inline_code(text):
     return INLINE_CODE.sub(lambda match: " " * len(match.group(0)), text)
 
 
-def _list_item(rest, list_indent, in_paragraph):
+def _list_item(rest, list_indent, in_paragraph, containers=None):
     """Return the match of the list item that starts REST, or None (CommonMark 5.2).
 
     REST is a line after its quote prefix. A thematic break such as "* * *" is no
     item. IN_PARAGRAPH: the line would otherwise continue a paragraph in the same
     quote. Then an item to the left of LIST_INDENT is the next item of the open
     list, and a new list starts only with a bullet or "1" and some text, and not
-    as indented code.
+    as indented code. CONTAINERS, when given, are the content indents of the open
+    items and 0. A marker four or more columns past all of them is indented code,
+    so in a paragraph it is a lazy line, not the next item.
     """
     if NO_PARAGRAPH.match(rest):
         return None
     item = LIST_ITEM_INDENT.match(rest)
-    if not item or not in_paragraph or len(item.group(1)) < list_indent:
+    if not item or not in_paragraph:
+        return item
+    if len(item.group(1)) < list_indent:
+        if (containers is not None and len(item.group(1)) >= 4
+                and not any(0 <= len(item.group(1)) - c <= 3 for c in (0, *containers))):
+            return None
         return item
     marker = item.group(2)
     if (len(item.group(1)) < list_indent + 4 and rest[item.end():].strip()
@@ -1130,7 +1137,7 @@ def _fence_item_indent(fence_line, raw_line, fence, list_indent, list_depth=0):
     return list_indent if list_indent and fence[2] >= list_indent and fence[1] == list_depth else 0
 
 
-def _fence_step(fence, line):
+def _fence_step(fence, line, container=None):
     """Return (is_fence_line, open_fence) after LINE.
 
     FENCE is None, or the open fence as (run, quote depth, indent). This follows
@@ -1139,7 +1146,9 @@ def _fence_step(fence, line):
     with only spaces or tabs after it, closes the block. A backtick fence has no
     backtick in its info string. List items are not tracked, so the indent of a
     fence is not limited to three columns. A closing fence may have at most three
-    columns more indent than the opening fence, also at the top level.
+    columns more indent than the container of the fence. CONTAINER is the content
+    indent of the list item that holds the fence, 0 at the top level. Without it,
+    the container is taken to start where the opening fence does.
     """
     # Tabs become spaces from the real column, so a tab after ">" counts correctly.
     line = line.expandtabs(4)
@@ -1161,7 +1170,7 @@ def _fence_step(fence, line):
     content = rest.lstrip(" \t")
     marker = CODE_FENCE.match(content)
     if (marker and marker.group(1)[0] == run[0] and len(marker.group(1)) >= len(run)
-            and _indent_width(rest) <= indent + 3
+            and _indent_width(rest) <= (indent if container is None else container) + 3
             and not content[marker.end():].strip(" \t")):
         return True, None
     return False, fence
@@ -1890,6 +1899,30 @@ def _front_matter(text):
     return "\n" * (end + 1) + "\n".join(lines[end + 1:]), pieces
 
 
+class _ItemStack(list):
+    """The content indents of the list items that hold the open item, with the quote
+    depth of each item in DEPTHS."""
+
+    def __init__(self, items=(), depths=()):
+        super().__init__(items)
+        self.depths = list(depths)
+
+    def append(self, indent, depth=0):
+        super().append(indent)
+        self.depths.append(depth)
+
+    def pop(self):
+        self.depths.pop()
+        return super().pop()
+
+    def clear(self):
+        super().clear()
+        self.depths.clear()
+
+    def copy(self):
+        return _ItemStack(self, self.depths)
+
+
 def lint(text, filename="<stdin>"):
     text, description = _front_matter(text)
     findings = []
@@ -1901,9 +1934,12 @@ def lint(text, filename="<stdin>"):
     # content indent of the open list item, so its indented lines are not code
     list_indent = 0
     # content indents of the items that contain the open item
-    list_stack = []
+    list_stack = _ItemStack()
     # content indent of the list item that holds the open fence, or 0
     fence_item_indent = 0
+    # (content indent, stack, quote depth) of the list the open fence's item was in
+    # as a child of a quote, to return to when that quote ends, or None
+    fence_parent = None
     # backtick run length of a code span that is open across lines, or 0
     open_span = 0
     paragraph_depth = 0
@@ -1999,6 +2035,52 @@ def lint(text, filename="<stdin>"):
         check(index + 1, value, column, line, 0, False, hidden=hidden,
               wraps=_html_item_wraps(value, line, hidden, 0))
     flush()
+    def leave_quoted_items(line_depth, lead):
+        """The quote of the open list ended: keep the outer items that LEAD reaches.
+
+        LEAD is the indent of the line before its text, after LINE_DEPTH quotes.
+        """
+        nonlocal list_indent, list_depth
+        # The items in a quote that ended are gone, and so are the items LEAD is left of.
+        while list_stack and (list_stack.depths[-1] > line_depth or list_stack[-1] > lead):
+            list_stack.pop()
+        if list_stack:
+            list_depth = list_stack.depths[-1]
+            list_indent = list_stack.pop()
+        else:
+            list_indent, list_depth = 0, line_depth
+
+    def container_of(indent):
+        """Return the content indent of the item that holds a line at INDENT, or 0.
+
+        That is the open item when INDENT reaches it, else the nearest outer item that
+        INDENT reaches.
+        """
+        if indent >= list_indent:
+            return list_indent
+        return max([c for c in list_stack if c <= indent], default=0)
+
+    def leave_items(line_depth, line):
+        """End the open list items that a new block on LINE, at LINE_DEPTH quotes, is left of.
+
+        A fence or an HTML block can interrupt a paragraph, so it is never a lazy line:
+        placed left of the content of an item, it ends that item and the child items in
+        it. At a smaller quote depth the quote of the list ended too. At a deeper quote
+        depth the indent before that quote counts.
+        """
+        nonlocal list_indent
+        if not list_indent:
+            return
+        if line_depth < list_depth:
+            leave_quoted_items(line_depth, _indent_width(_strip_quotes(line.expandtabs(4))[1]))
+            return
+        lead = _indent_width(_strip_quotes(line.expandtabs(4), list_depth)[1])
+        while list_stack and lead < list_indent:
+            list_indent = list_stack.pop()
+        if lead < list_indent:
+            list_indent = 0
+            list_stack.clear()
+
     def closes_later(run):
         """True when a run of length RUN closes a span on a later line of this paragraph."""
         nonlocal span_end, span_runs
@@ -2021,14 +2103,28 @@ def lint(text, filename="<stdin>"):
             # The quote that holds the fence ended: judge this line as any other line.
             # A list item that holds the fence was in that quote, so it ended too.
             if fence_item_indent and fence[1] > 0:
-                list_indent, list_stack = 0, []
+                list_indent = 0
+                list_stack.clear()
+                if fence_parent and _strip_quotes(raw_line.expandtabs(4))[0] >= fence_parent[2]:
+                    # The item of the fence was in a quote in an outer item: that item goes on.
+                    list_indent, list_depth = fence_parent[0], fence_parent[2]
+                    list_stack = fence_parent[1]
             fence = None
         elif fence is not None and fence_item_indent:
             # A fence in a list item ends where the item ends: at a line with text
             # and less indent than the content of the item (#74).
             fence_rest = _strip_quotes(raw_line.expandtabs(4), fence[1])[1]
             if fence_rest.strip() and _indent_width(fence_rest) < fence_item_indent:
+                # The item of the fence ended, and so did the items inside it that this
+                # line is left of.
+                leave_items(fence[1], raw_line)
                 fence = None
+        elif (fence is not None and list_indent and fence[1] > list_depth and raw_line.strip()
+              and _indent_width(_strip_quotes(raw_line.expandtabs(4), list_depth)[1]) < list_indent):
+            # The fence is in a quote in a list item. A line left of the content of the
+            # item ends the item, and so the quote and the fence. This line is no lazy
+            # line, as a fence is no paragraph.
+            fence = None
         in_html = False
         if fence is None:
             # An HTML block can sit in a block quote. It ends when its quote ends. An
@@ -2045,6 +2141,7 @@ def lint(text, filename="<stdin>"):
             in_html, html_block = _html_block_step(html_block, line_unquoted, continues)
             if in_html and not was_html:
                 html_depth = line_depth
+                leave_items(line_depth, raw_line)
         if in_html:
             # An HTML block holds literal text until it ends, so no fence opens in it.
             is_fence = False
@@ -2059,21 +2156,35 @@ def lint(text, filename="<stdin>"):
             was_open = fence is not None
             fence_depth, fence_rest = _strip_quotes(fence_line.expandtabs(4))
             if (not was_open and fence_line == raw_line
-                    and _indent_width(fence_rest) >= (list_indent if fence_depth == list_depth else 0) + 4):
-                # Four columns past the item content, a fence line is no fence: it is
-                # indented code, or paragraph text that may end a code span ("2. ```"
-                # before it).
+                    and _indent_width(fence_rest) >= 4
+                    and _indent_width(fence_rest) >= (container_of(_indent_width(fence_rest))
+                                                      if fence_depth == list_depth else 0) + 4):
+                # Four columns past the content of the item that holds the line, a fence
+                # line is no fence: it is indented code, or paragraph text that may end a
+                # code span ("2. ```" before it). A line left of the open item is in an
+                # outer item, or in no item.
                 is_fence = False
             else:
-                is_fence, fence = _fence_step(fence, fence_line)
+                is_fence, fence = _fence_step(fence, fence_line,
+                                              0 if was_open and not fence_item_indent and not list_indent else None)
             if fence is not None and not was_open:
+                if fence_line == raw_line:
+                    leave_items(fence_depth, raw_line)
                 fence_item_indent = _fence_item_indent(fence_line, raw_line, fence, list_indent, list_depth)
+                fence_parent = ((list_indent, list_stack[:], list_depth)
+                                if fence_line != raw_line and list_indent and list_depth < fence[1]
+                                and _indent_width(_strip_quotes(raw_line.expandtabs(4), list_depth)[1]) >= list_indent
+                                else None)
                 if fence_line != raw_line:
                     # The fence line is skipped below, so open its list item here:
                     # the text after the fence is in that item, not indented code.
                     marker_indent = _indent_width(_strip_quotes(raw_line.expandtabs(4), fence[1])[1])
+                    if fence[1] < list_depth:
+                        # The quote that held the open list ended: so did the list.
+                        list_indent = 0
+                        list_stack.clear()
                     if list_indent and marker_indent >= list_indent:
-                        list_stack.append(list_indent)
+                        list_stack.append(list_indent, list_depth)
                     else:
                         while list_stack and list_stack[-1] >= fence_item_indent:
                             list_stack.pop()
@@ -2115,6 +2226,10 @@ def lint(text, filename="<stdin>"):
         # The line that ends the list is unsure too, unless a blank line ends it.
         unsure = unsure_list and not after_blank
         if rest.strip() and not in_html:
+            if list_indent and depth < list_depth and new_paragraph:
+                # The quote that holds the list ended, and this is no lazy line: the
+                # list ended with it, but an outer item can go on.
+                leave_quoted_items(depth, indent)
             if indent >= list_indent + 4:
                 if not was_paragraph:
                     in_paragraph = False
@@ -2122,7 +2237,8 @@ def lint(text, filename="<stdin>"):
             else:
                 # An item line sets the content indent also after a text line or
                 # in a tight list. A lazy line does not end the item.
-                item = _list_item(rest, list_indent, was_paragraph and depth == prev_depth)
+                item = _list_item(rest, list_indent, was_paragraph and depth == prev_depth,
+                                  list_stack)
                 if item:
                     new_indent = len(item.group(0)) if item.group(3) else len(item.group(0)) + 1
                     code_first = len(item.group(3)) > 4 and rest[item.end():].strip()
@@ -2130,16 +2246,26 @@ def lint(text, filename="<stdin>"):
                         # More than four spaces after the marker: the content starts one
                         # column after it, and the first line is indented code (CommonMark 5.2).
                         new_indent = len(item.group(1)) + len(item.group(2)) + 1
+                    # An item whose marker is left of the content of an outer item is no
+                    # child of that item: it ended.
+                    while (list_stack and list_stack[-1] > len(item.group(1))
+                           and list_stack.depths[-1] >= depth):
+                        list_stack.pop()
                     # A child item starts at the content indent of the open item or
                     # deeper. A sibling with a wider marker ("9." then "10.") is no child.
-                    if list_indent and len(item.group(1)) >= list_indent:
-                        list_stack.append(list_indent)
+                    # An item in a quote that is in the open item is its child too.
+                    if list_indent and (len(item.group(1)) >= list_indent
+                                        or (depth > list_depth and lead >= list_indent)):
+                        list_stack.append(list_indent, list_depth)
                     else:
-                        while list_stack and list_stack[-1] >= new_indent:
+                        while (list_stack and list_stack[-1] >= new_indent
+                               and list_stack.depths[-1] >= depth):
                             list_stack.pop()
                     list_indent = new_indent
                     list_depth = depth
                     if code_first:
+                        # The item starts a new block, so the sentence before it ends here.
+                        flush()
                         in_paragraph = False
                         continue
                 elif indent < list_indent and not (was_paragraph and in_paragraph and depth <= prev_depth):
@@ -3462,6 +3588,41 @@ def selftest():
     # a quote after a paragraph starts a block quote, so a type 7 tag in it starts a block
     findings, _ = lint("Paragraph.\n> <widget>\n> ```\n> Text; here.\n> ```")
     assert [(f["rule"], f["line"]) for f in findings] == [("semicolon", 4)], findings
+    # #80: six cases where the fixes for #74, #75 and #79 broke a result. The expected
+    # lines are those of CommonMark.
+    for text, lines_ in (
+            # 1. text after a quote in an item is the item's text, not indented code
+            ("- a\n  > - ```\n  >   code\n\n    more; y\n", [5]),
+            # 2. a top-level fence, HTML block or comment ends the list before it
+            ("- a\n\n```\ncode\n```\n  ```\nmore; x\n  ```\nOut; y.\n", [9]),
+            ("- a\n\n<div>\n</div>\n\n  ```\nmore; x\n  ```\nOut; y.\n", [9]),
+            ("- a\n\n<!-- note -->\n\n  ```\nmore; x\n  ```\nOut; y.\n", [8]),
+            # 3. a fence indented four columns is no closing fence of a fence at the top level
+            ("  ```md\n    ```\n    x\n    ```\n  ```\n\nLater; z.\n", [7]),
+            # 4. a marker four columns in, in a paragraph, is a lazy line, not an item
+            (" 1.  Run the job\n    -     then; wait\n", [2]),
+            # 6. a quoted item whose first line is code ends with its quote
+            ("> -     ```\n    code; here\n\nLater; z.\n", [4]),
+            # the same cases one level down, and in a quote
+            ("- a\n  - b\n  ```\n  code\n- x; y\n\nProse; z.\n", [5, 7]),
+            ("- a\n\n```\nx\n```\n    code; x\n", []),
+            ("- a\n\n  > ```\n  > x\n> more; y\n", [5]),
+            # review of the fix: a nested item still closes its fence, and a quote that ends keeps
+            # the outer item it was in, but not an item that ended before the quote
+            ("- - a\n    ~~~\n       ~~~\n  x; y\n", [4]),
+            ("- a\n> - ```\n    x; y\n", []),
+            ("- a\n  > - a\n    -     x; y\n", []),
+            ("- a\n  > - a\n  <!-- a -->\n    x; y\n", [4]),
+            ("- a\n  > - b\n  > - c\n\n    x; y\n", [5]),
+            (">  - a\n>    > - b\n\n      x; y\n", []),
+            ("- a\n  ```\n     x\n     ```\n  ```\nb; c\n", [6]),
+            ("- ```\n     x\n  ```\n  after; y\n", [4])):
+        assert semicolon_lines(text) == lines_, (text, semicolon_lines(text))
+    # 5. an item whose first line is code ends the sentence before it
+    findings, _ = lint("Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi\n"
+                       "-     code here\n"
+                       "  omicron pi rho sigma tau upsilon phi chi psi omega one two three end.\n")
+    assert not any(f["rule"] == "long-sentence" for f in findings), findings
     print("selftest OK")
 
 
