@@ -2171,7 +2171,7 @@ def lint(text, filename="<stdin>"):
                 if fence_line == raw_line:
                     leave_items(fence_depth, raw_line)
                 fence_item_indent = _fence_item_indent(fence_line, raw_line, fence, list_indent, list_depth)
-                fence_parent = ((list_indent, list_stack[:], list_depth)
+                fence_parent = ((list_indent, list_stack.copy(), list_depth)
                                 if fence_line != raw_line and list_indent and list_depth < fence[1]
                                 and _indent_width(_strip_quotes(raw_line.expandtabs(4), list_depth)[1]) >= list_indent
                                 else None)
@@ -3623,6 +3623,8 @@ def selftest():
                        "-     code here\n"
                        "  omicron pi rho sigma tau upsilon phi chi psi omega one two three end.\n")
     assert not any(f["rule"] == "long-sentence" for f in findings), findings
+    # an item that ends the quote of a fence in an outer item is item text (#85)
+    assert semicolon_lines("- a\n  > - ```\n  >   code\n  - b; c\n") == [4]
     print("selftest OK")
 
 
