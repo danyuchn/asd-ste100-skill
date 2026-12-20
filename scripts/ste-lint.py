@@ -2114,27 +2114,35 @@ def lint(text, filename="<stdin>"):
             list_indent = 0
             list_stack.clear()
 
-    def leave_outer_items(line_depth, line):
-        """End the open items that a line with a quote prefix is left of.
+    def first_left_item(line_depth, line):
+        """Return the index of the outermost open item that a quote on LINE is left of, or None.
 
-        The line has LINE_DEPTH quotes. An item at a smaller quote depth holds it only
-        when the indent before the next quote reaches the content of the item: a line
-        with ">" that is left of it starts a new quote, not a lazy line. The items
-        inside that item ended too.
+        The line has LINE_DEPTH quotes. The items are the stack and the open item, outermost
+        first. An item at a smaller quote depth holds the line only when the indent before
+        the next quote reaches the content of the item: a line with ">" that is left of it
+        starts a new quote, not a lazy line.
         """
-        nonlocal list_indent, list_depth
         items = list(zip(list_stack, list_stack.depths)) + [(list_indent, list_depth)]
         for position, (content, item_depth) in enumerate(items):
             if item_depth < line_depth and _indent_width(
                     _strip_quotes(line.expandtabs(4), item_depth)[1]) < content:
-                list_stack.clear()
-                for kept, kept_depth in items[:max(position - 1, 0)]:
-                    list_stack.append(kept, kept_depth)
-                if position:
-                    list_indent, list_depth = items[position - 1]
-                else:
-                    list_indent, list_depth = 0, line_depth
-                return
+                return position
+        return None
+
+    def leave_outer_items(line_depth, line):
+        """End the open items that a line with a quote prefix is left of, and the items inside them."""
+        nonlocal list_indent, list_depth
+        position = first_left_item(line_depth, line)
+        if position is None:
+            return
+        items = list(zip(list_stack, list_stack.depths)) + [(list_indent, list_depth)]
+        list_stack.clear()
+        for kept, kept_depth in items[:max(position - 1, 0)]:
+            list_stack.append(kept, kept_depth)
+        if position:
+            list_indent, list_depth = items[position - 1]
+        else:
+            list_indent, list_depth = 0, line_depth
 
     def closes_later(run):
         """True when a run of length RUN closes a span on a later line of this paragraph."""
@@ -2194,6 +2202,10 @@ def lint(text, filename="<stdin>"):
                       and _indent_width(line_unquoted) < html_item_indent):
                     # The item that holds the block ended: a block is no paragraph, so
                     # no lazy line keeps the item open.
+                    html_block = None
+                elif line_depth and list_indent and first_left_item(line_depth, raw_line) is not None:
+                    # A quote that starts left of an outer item is a new quote: the block
+                    # that was in the old one ended.
                     html_block = None
             if html_block is None:
                 line_depth, line_unquoted = _strip_quotes(raw_line.expandtabs(4))
@@ -2317,8 +2329,9 @@ def lint(text, filename="<stdin>"):
             else:
                 # An item line sets the content indent also after a text line or
                 # in a tight list. A lazy line does not end the item.
-                item = _list_item(rest, list_indent, was_paragraph and depth == prev_depth,
-                                  list_stack)
+                # In a quote deeper than the open item, the indent starts after the ">".
+                item = _list_item(rest, 0 if depth > list_depth else list_indent,
+                                  was_paragraph and depth == prev_depth, list_stack)
                 if item:
                     new_indent = len(item.group(0)) if item.group(3) else len(item.group(0)) + 1
                     code_first = len(item.group(3)) > 4 and rest[item.end():].strip()
@@ -2384,7 +2397,7 @@ def lint(text, filename="<stdin>"):
             paragraph_depth = 0
             _, html_block = _html_block_step(None, item_text, False)
             html_depth = depth
-            html_item_indent = list_indent
+            html_item_indent = len(rest) - len(item_text)  # the innermost item of the line
         if HTML_BLOCK_TAG.match(raw_line.lstrip()):
             for tag in HTML_BLOCK_TAG.finditer(_mask_inline_code(raw_line)):
                 name = tag.group(2).lower()
@@ -3786,7 +3799,20 @@ def selftest():
             ("- <div>\n      text; y\n  </div>\n", [2]),
             ("- <div>\n  text; y\n\n  after; z\n", [2, 4]),
             ("  - <div>\n  - b; c\n", [2]),
-            ("1. <!-- a\n   b; c -->\n   d; e\n", [2, 3])):
+            ("1. <!-- a\n   b; c -->\n   d; e\n", [2, 3]),
+            # second review of #89: a marker with nothing after it cannot end a paragraph in
+            # a quote, whatever the indent of the item that holds the quote
+            ("- a\n  > b\n  > *\n  >       text; y\n", [4]),
+            ("- a\n  > b\n  > +\n  >       text; y\n", [4]),
+            ("- a\n  > b\n  > 1.\n  >       text; y\n", [4]),
+            # an HTML block that opens in the innermost of two items on one line ends with
+            # that item, and the outer item holds the next fence
+            ("- - <div>\n  ~~~\n  code; y\n  ~~~\n", []),
+            ("1. - <div>\n   ~~~\n   code; y\n   ~~~\n", []),
+            # a new quote that starts left of the outer item is no part of the old quote
+            ("- a\n  > - <div>\n>   ~~~\n>   code; y\n>   ~~~\n", []),
+            # the same quote moved right: the HTML block goes on, and its text is prose
+            ("- a\n  > - <div>\n  >   ~~~\n  >   code; y\n  >   ~~~\n", [4])):
         assert semicolon_lines(text) == lines_, (text, semicolon_lines(text))
     print("selftest OK")
 
