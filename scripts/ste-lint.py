@@ -1984,6 +1984,7 @@ def lint(text, filename="<stdin>"):
     unsure_list = False
     list_depth = 0  # the quote depth of the open list item
     blank_item = False  # the line before is a list item with nothing after its marker
+    html_item_indent = 0  # content indent of the item whose first line opened the HTML block, or 0
     unquoted = ""  # the line before, after its quote prefix
     in_quote = False
     after_boundary = True
@@ -2113,6 +2114,28 @@ def lint(text, filename="<stdin>"):
             list_indent = 0
             list_stack.clear()
 
+    def leave_outer_items(line_depth, line):
+        """End the open items that a line with a quote prefix is left of.
+
+        The line has LINE_DEPTH quotes. An item at a smaller quote depth holds it only
+        when the indent before the next quote reaches the content of the item: a line
+        with ">" that is left of it starts a new quote, not a lazy line. The items
+        inside that item ended too.
+        """
+        nonlocal list_indent, list_depth
+        items = list(zip(list_stack, list_stack.depths)) + [(list_indent, list_depth)]
+        for position, (content, item_depth) in enumerate(items):
+            if item_depth < line_depth and _indent_width(
+                    _strip_quotes(line.expandtabs(4), item_depth)[1]) < content:
+                list_stack.clear()
+                for kept, kept_depth in items[:max(position - 1, 0)]:
+                    list_stack.append(kept, kept_depth)
+                if position:
+                    list_indent, list_depth = items[position - 1]
+                else:
+                    list_indent, list_depth = 0, line_depth
+                return
+
     def closes_later(run):
         """True when a run of length RUN closes a span on a later line of this paragraph."""
         nonlocal span_end, span_runs
@@ -2167,6 +2190,11 @@ def lint(text, filename="<stdin>"):
                 line_depth, line_unquoted = _strip_quotes(raw_line.expandtabs(4), html_depth)
                 if line_depth < html_depth:
                     html_block = None
+                elif (html_item_indent and line_unquoted.strip()
+                      and _indent_width(line_unquoted) < html_item_indent):
+                    # The item that holds the block ended: a block is no paragraph, so
+                    # no lazy line keeps the item open.
+                    html_block = None
             if html_block is None:
                 line_depth, line_unquoted = _strip_quotes(raw_line.expandtabs(4))
             # A deeper quote starts a block quote, which a paragraph outside it does not continue.
@@ -2175,6 +2203,7 @@ def lint(text, filename="<stdin>"):
             in_html, html_block = _html_block_step(html_block, line_unquoted, continues)
             if in_html and not was_html:
                 html_depth = line_depth
+                html_item_indent = 0
                 leave_items(line_depth, raw_line)
         if in_html:
             # An HTML block holds literal text until it ends, so no fence opens in it.
@@ -2271,16 +2300,17 @@ def lint(text, filename="<stdin>"):
                 list_indent = list_stack.pop()
             else:
                 list_indent = 0
-        if not rest.strip() and depth > list_depth and not in_html:
-            # A line with only ">" starts a quote, which no item holds when the line is
-            # left of the content of the item.
-            leave_items(depth, raw_line)
+        if depth and list_indent and not in_html:
+            # A quote that starts left of the content of an item is no part of that item,
+            # also a line with only ">".
+            leave_outer_items(depth, raw_line)
         if rest.strip() and not in_html:
             if list_indent and depth < list_depth and new_paragraph:
                 # The quote that holds the list ended, and this is no lazy line: the
                 # list ended with it, but an outer item can go on.
                 leave_quoted_items(depth, indent)
-            if indent >= list_indent + 4:
+            # In a quote deeper than the open item, the indent starts after the ">".
+            if indent >= (0 if depth > list_depth else list_indent) + 4:
                 if not was_paragraph:
                     in_paragraph = False
                     continue
@@ -2341,12 +2371,20 @@ def lint(text, filename="<stdin>"):
                 and (depth > list_depth or item_text.startswith(">") or NO_PARAGRAPH.match(item_text)
                      or HTML_TYPE7.match(item_text) or any(start.match(item_text) for start, _ in HTML_BLOCK_KINDS))):
             unsure_list = True
-        if (item and in_paragraph and (HTML_TYPE7.match(item_text)
-                                       or any(start.match(item_text) for start, _ in HTML_BLOCK_KINDS))):
-            # The item starts with an HTML block, not a paragraph: the next line is
-            # no lazy line of it.
+        if item and in_paragraph and blank_item:
+            # An item with nothing after its marker has no paragraph.
             in_paragraph = False
             paragraph_depth = 0
+        elif (item and in_paragraph and (HTML_TYPE7.match(item_text)
+                                         or any(start.match(item_text) for start, _ in HTML_BLOCK_KINDS))):
+            # The item starts with an HTML block, not a paragraph: the next line is
+            # no lazy line of it, and it holds that line until a blank line or the
+            # end of the item.
+            in_paragraph = False
+            paragraph_depth = 0
+            _, html_block = _html_block_step(None, item_text, False)
+            html_depth = depth
+            html_item_indent = list_indent
         if HTML_BLOCK_TAG.match(raw_line.lstrip()):
             for tag in HTML_BLOCK_TAG.finditer(_mask_inline_code(raw_line)):
                 name = tag.group(2).lower()
@@ -3719,7 +3757,8 @@ def selftest():
             ("  - x\n> \n    more; y\n", []),
             # 2. an item that starts with an HTML block has no paragraph to continue
             ("-    <v>\n    -     code;\n", []),
-            ("-    <v>\n     -     code;\n", []),
+            # the item holds a line indented to its content, and the text of an HTML block is prose
+            ("-    <v>\n     -     code;\n", [2]),
             # 3. a quote in an item, with a marker and a fence on one line, and a closed fence
             ("- a\n  > - ```\n  >   code\n  >   ```\n\n    more; y\n", [6]),
             # 4. a quote with a list in an item, then a fence or an HTML block left of that list
@@ -3728,7 +3767,26 @@ def selftest():
             # 5. a quote with a list in an item, then a fence indented four spaces
             ("- a\n  > - b\n\n    ```\n    x\n    ```\n  more; z\n", [7]),
             # six columns in, the fence is indented code in the item, and the text after it is prose
-            ("- a\n  > - b\n\n      ```\n      x\n      ```\n  more; z\n", [7])):
+            ("- a\n  > - b\n\n      ```\n      x\n      ```\n  more; z\n", [7]),
+            # review of #89: an item with nothing after its marker holds no paragraph, so
+            # a list item or a fence after it can start
+            ("-    \n  2. ```\n     code; y\n", []),
+            ("-    \n  -\n      text; y\n", [3]),
+            ("-    \n      code; y\n", []),
+            ("-\n  2. ```\n     code; y\n", []),
+            # a quote at the quote depth of an item, left of the content of the outer item,
+            # is no part of that item
+            ("- a\n  > - ```\n  >   ```\n>\n    code; y\n", []),
+            ("- a\n  > - ```\n  >   ```\n> text\n    code; y\n", [5]),
+            ("- a\n  > - ```\n  >   ```\n  >\n    code; y\n", [5]),
+            # four columns after a ">" are indented code, whatever item holds the quote
+            ("- a\n  > - b\n  > ```\n  > ```\n  >     code; y\n", []),
+            ("- a\n  > b\n  >\n  >     code; y\n", []),
+            # the text of an HTML block that an item starts is prose, until the block or the item ends
+            ("- <div>\n      text; y\n  </div>\n", [2]),
+            ("- <div>\n  text; y\n\n  after; z\n", [2, 4]),
+            ("  - <div>\n  - b; c\n", [2]),
+            ("1. <!-- a\n   b; c -->\n   d; e\n", [2, 3])):
         assert semicolon_lines(text) == lines_, (text, semicolon_lines(text))
     print("selftest OK")
 
