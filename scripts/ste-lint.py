@@ -19,6 +19,7 @@ Exit 2 on a usage error (unknown flag, bad value, unknown rule, unreadable file)
 import argparse
 import bisect
 import contextlib
+import functools
 import html.entities
 import io
 import json
@@ -185,8 +186,28 @@ ABBREVIATIONS = {"vs.", "cf.", "approx.", "mr.", "mrs.", "ms.", "dr.", "fig.", "
 DOTTED_ABBREVIATION = re.compile(r"(?:[a-z]\.){2,}", re.I)
 
 
+CONSONANT_Y = re.compile(r"[^aeiou]y$")
+CONSONANT_VOWEL_CONSONANT = re.compile(r"(?:^|[^aeiou])[aeiou][^aeiouwxy]$")
+# "beginning" is mostly the noun ("from the beginning"), not the action.
+NO_DOUBLED_FORMS = {"begin"}
+
+
+# Built once per base word: lint() asks for each group member on each prose line.
+@functools.lru_cache(maxsize=None)
 def _word_re(base):
-    return re.compile(r"\b" + base + r"(?:s|es|ed|d|ing)?\b", re.I)
+    # The regular forms of the verb: "checks", "checked", "checking". A final
+    # e drops before -ing ("deleting"), a y after a consonant turns to i
+    # ("verified"), and a final consonant after one vowel can double ("stopped").
+    # The doubling pattern also allows spellings English never uses, such as
+    # "alterred", which does not matter because they do not turn up in text.
+    forms = base + r"(?:s|es|ed|d|ing)?"
+    if base.endswith("e"):
+        forms += "|" + base[:-1] + "ing"
+    elif CONSONANT_Y.search(base):
+        forms += "|" + base[:-1] + "i(?:es|ed)"
+    elif CONSONANT_VOWEL_CONSONANT.search(base) and base not in NO_DOUBLED_FORMS:
+        forms += "|" + base + base[-1] + "(?:ed|ing)"
+    return re.compile(r"\b(?:" + forms + r")\b", re.I)
 
 
 def _count_words(text):
@@ -2987,6 +3008,25 @@ def selftest():
     # single consistent term: no flag
     findings, _ = lint("Check the config. Check the output.")
     assert not any(f["rule"] == "synonym-rotation" for f in findings)
+    # the other regular forms of a verb count too: a dropped e, y to i, a doubled consonant
+    for text, pair, word in (
+            ("Remove the old logs. Then the script is deleting the cache.", "'delete' and 'remove'", "deleting"),
+            ("Check the hash. The tool verified the file.", "'verify' and 'check'", "verified"),
+            ("Change the mode. The script modifies the file.", "'modify' and 'change'", "modifies"),
+            ("Halt the job. Then the next job stopped.", "'stop' and 'halt'", "stopped"),
+            ("Fetch the token before getting the file.", "'get' and 'fetch'", "getting"),
+            ("Utilize the cache. Then the job is using the disk.", "'use' and 'utilize'", "using")):
+        findings, _ = lint(text)
+        rot = [f for f in findings if f["rule"] == "synonym-rotation"]
+        assert len(rot) == 1 and pair in rot[0]["message"] and rot[0]["match"] == word, (text, rot)
+    # three forms of one verb are one term; irregular forms ("shown") and the
+    # noun "beginning" do not count, and w, x and y never double ("fixxed")
+    for text in ("Check the file. The tool checked it. It is checking again.",
+                 "Display the plot. It is shown below.",
+                 "Start the service. Read the log from the beginning."):
+        findings, _ = lint(text)
+        assert not any(f["rule"] == "synonym-rotation" for f in findings), (text, findings)
+    assert _word_re("fix").search("fixed") and not _word_re("fix").search("fixxed")
     # a bare file name is not a verb
     findings, _ = lint(
         "Check the figure before you export it. Then run verify-geometry.py on the exported file.")
