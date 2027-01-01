@@ -270,8 +270,7 @@ def _breaks_paragraph(depth, line, list_indent):
                     or (_fence_step(None, line)[0] and _indent_width(rest) < list_indent + 4)
                     or (line_depth == depth and in_item and SETEXT_UNDERLINE.match(rest))
                     or any(start.match(rest) for start, _ in HTML_BLOCK_KINDS)
-                    or (_indent_width(rest) < list_indent + 4
-                        and _list_item(rest, list_indent, line_depth == depth))))
+                    or _list_item(rest, list_indent, line_depth == depth)))
 
 
 def _paragraph_runs(lines, start, depth, list_indent, table_lines=()):
@@ -1955,8 +1954,9 @@ def lint(text, filename="<stdin>"):
     html_block = None
     html_depth = 0
     in_paragraph = False
-    # quote levels that start after a list marker in the open paragraph ("- > a")
-    marker_quotes = 0
+    # the deepest quote level seen in the open paragraph, also after a list marker
+    # ("- > a"). A lazy line does not lower it.
+    quote_seen = 0
     # content indent of the open list item, so its indented lines are not code
     list_indent = 0
     # content indents of the items that contain the open item
@@ -2162,7 +2162,7 @@ def lint(text, filename="<stdin>"):
     for lineno, raw_line in enumerate(lines, 1):
         was_paragraph = in_paragraph
         if not was_paragraph:
-            marker_quotes = 0
+            quote_seen = 0
         empty_item = blank_item
         blank_item = False
         new_paragraph = not was_paragraph or _breaks_paragraph(paragraph_depth, raw_line, list_indent)
@@ -2331,7 +2331,7 @@ def lint(text, filename="<stdin>"):
             # In a quote deeper than the open item, the indent starts after the ">".
             if indent >= (0 if depth > list_depth else list_indent) + 4:
                 # A paragraph outside a deeper quote does not go on into it.
-                deeper = depth > prev_depth + marker_quotes
+                deeper = depth > max(prev_depth, quote_seen)
                 if not was_paragraph or deeper:
                     if deeper:
                         flush()
@@ -2395,8 +2395,8 @@ def lint(text, filename="<stdin>"):
                 and (depth > list_depth or item_text.startswith(">") or NO_PARAGRAPH.match(item_text)
                      or HTML_TYPE7.match(item_text) or any(start.match(item_text) for start, _ in HTML_BLOCK_KINDS))):
             unsure_list = True
-        if item:
-            marker_quotes = MARKERS_AND_QUOTES.match(rest).group().count(">")
+        marker_quotes = MARKERS_AND_QUOTES.match(rest).group().count(">") if item else 0
+        quote_seen = max(quote_seen, depth + marker_quotes)
         # spaces after the last marker of an item line
         marker_gap = _indent_width(rest[len(rest[:-len(item_text) or None].rstrip()):])
         if item and in_paragraph and blank_item:
@@ -3865,6 +3865,8 @@ def selftest():
             ("- 1.     <v>\n          text;\n", []),
             # a marker four columns past the item is a lazy line: the quote goes on
             ("> > a\n    -\n>      code;\n", [3]),
+            ("> - a\n    - b\n>     c;\n", [3]),
+            ("> 1. a\n    - b\n>     c\n>     d;\n", [4]),
             (">x;\n    1.     > x;\n>     x;\n", [1, 2, 3])):
         assert semicolon_lines(text) == lines_, (text, semicolon_lines(text))
     print("selftest OK")
