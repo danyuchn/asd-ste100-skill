@@ -2323,7 +2323,10 @@ def lint(text, filename="<stdin>"):
                 leave_quoted_items(depth, indent)
             # In a quote deeper than the open item, the indent starts after the ">".
             if indent >= (0 if depth > list_depth else list_indent) + 4:
-                if not was_paragraph:
+                # A paragraph outside a deeper quote does not go on into it.
+                if not was_paragraph or depth > prev_depth:
+                    if depth > prev_depth:
+                        flush()
                     in_paragraph = False
                     continue
             else:
@@ -2388,8 +2391,11 @@ def lint(text, filename="<stdin>"):
             # An item with nothing after its marker has no paragraph.
             in_paragraph = False
             paragraph_depth = 0
-        elif (item and in_paragraph and (HTML_TYPE7.match(item_text)
-                                         or any(start.match(item_text) for start, _ in HTML_BLOCK_KINDS))):
+        elif (item and in_paragraph and _indent_width(
+                # more than four spaces after the last marker: the HTML is indented code
+                rest[len(rest[:-len(item_text) or None].rstrip()):]) <= 4
+              and (HTML_TYPE7.match(item_text)
+                   or any(start.match(item_text) for start, _ in HTML_BLOCK_KINDS))):
             # The item starts with an HTML block, not a paragraph: the next line is
             # no lazy line of it, and it holds that line until a blank line or the
             # end of the item.
@@ -3813,6 +3819,24 @@ def selftest():
             ("- a\n  > - <div>\n>   ~~~\n>   code; y\n>   ~~~\n", []),
             # the same quote moved right: the HTML block goes on, and its text is prose
             ("- a\n  > - <div>\n  >   ~~~\n  >   code; y\n  >   ~~~\n", [4])):
+        assert semicolon_lines(text) == lines_, (text, semicolon_lines(text))
+    # #90: the expected lines are those of CommonMark (pandoc and GitHub agree).
+    for text, lines_ in (
+            # an item starts an HTML block, so the next line is text of that block, not
+            # a sub-item or a fence
+            ("- <v>\n  -     code;\n", [2]),
+            ("- <v>\n  ```\n  code;\n", [3]),
+            ("1. <v>\n   -     code;\n", [2]),
+            # a deeper quote does not continue the paragraph, so four columns are code
+            ("- a\n>     -     code;\n", []),
+            ("a\n>     code;\n", []),
+            # four columns, then ">", outside any item: indented code
+            (">-\n    >text;\n", []),
+            ("-\n>\n    >text;\n", []),
+            # more than four spaces after the inner marker: the tag is code, so no HTML
+            # block starts and the next line is item text
+            ("- 1.     <v>\n      text;\n", [2]),
+            ("- - 1.     <div>\n        text;\n", [2])):
         assert semicolon_lines(text) == lines_, (text, semicolon_lines(text))
     print("selftest OK")
 
