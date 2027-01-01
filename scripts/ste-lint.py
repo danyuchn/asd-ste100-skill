@@ -166,6 +166,8 @@ HTML_BLOCK_TAG = re.compile(
 # The indent and the list markers before the text of a line, after its quote prefix.
 ITEM_PREFIX = re.compile(r"[ \t]*(?:(?:[-*+]|[0-9]{1,9}[.)])[ \t]+)*")
 # Any list marker at any depth starts a new prose block.
+# The list markers and quote marks that start a line, after its quote prefix.
+MARKERS_AND_QUOTES = re.compile(r"[ \t]*(?:(?:[-*+]|[0-9]{1,9}[.)])[ \t]+|>[ \t]*)*")
 ANY_LIST_ITEM = re.compile(r"^\s*(?:[-*+]|[0-9]+[.)])(?:\s|$)")
 # A letter or a digit: a token without one is punctuation, not a word.
 WORD_CHAR = re.compile(r"[^\W_]")
@@ -1952,6 +1954,12 @@ def lint(text, filename="<stdin>"):
     html_block = None
     html_depth = 0
     in_paragraph = False
+    # the deepest quote level seen in the open paragraph, also after a list marker
+    # ("- > a") or an item indent. A lazy line does not lower it.
+    quote_seen = 0
+    # False when a line of the open paragraph is indented four columns or starts
+    # with "<": the pass does not follow the blocks such a line can open
+    plain = True
     # content indent of the open list item, so its indented lines are not code
     list_indent = 0
     # content indents of the items that contain the open item
@@ -2156,6 +2164,9 @@ def lint(text, filename="<stdin>"):
 
     for lineno, raw_line in enumerate(lines, 1):
         was_paragraph = in_paragraph
+        if not was_paragraph:
+            quote_seen = 0
+            plain = True
         empty_item = blank_item
         blank_item = False
         new_paragraph = not was_paragraph or _breaks_paragraph(paragraph_depth, raw_line, list_indent)
@@ -2323,7 +2334,11 @@ def lint(text, filename="<stdin>"):
                 leave_quoted_items(depth, indent)
             # In a quote deeper than the open item, the indent starts after the ">".
             if indent >= (0 if depth > list_depth else list_indent) + 4:
-                if not was_paragraph:
+                # A paragraph outside a deeper quote does not go on into it.
+                deeper = plain and depth > max(prev_depth, quote_seen)
+                if not was_paragraph or deeper:
+                    if deeper:
+                        flush()
                     in_paragraph = False
                     continue
             else:
@@ -2384,8 +2399,21 @@ def lint(text, filename="<stdin>"):
                 and (depth > list_depth or item_text.startswith(">") or NO_PARAGRAPH.match(item_text)
                      or HTML_TYPE7.match(item_text) or any(start.match(item_text) for start, _ in HTML_BLOCK_KINDS))):
             unsure_list = True
+        quote_seen = max(quote_seen, depth + MARKERS_AND_QUOTES.match(rest).group().count(">"))
+        plain = plain and indent < 4 and not item_text.startswith("<")
+        # spaces after the last marker of an item line
+        marker_gap = _indent_width(rest[len(rest[:-len(item_text) or None].rstrip()):])
         if item and in_paragraph and blank_item:
             # An item with nothing after its marker has no paragraph.
+            in_paragraph = False
+            paragraph_depth = 0
+        elif (item and in_paragraph and marker_gap > 4
+              and (HTML_TYPE7.match(item_text)
+                   or any(start.match(item_text) for start, _ in HTML_BLOCK_KINDS))):
+            # More than four spaces after an inner marker: the HTML is indented code
+            # in the inner item, whose content starts one column after that marker.
+            list_stack.append(list_indent, list_depth)
+            list_indent = len(rest) - len(item_text) - marker_gap + 1
             in_paragraph = False
             paragraph_depth = 0
         elif (item and in_paragraph and (HTML_TYPE7.match(item_text)
@@ -3813,6 +3841,44 @@ def selftest():
             ("- a\n  > - <div>\n>   ~~~\n>   code; y\n>   ~~~\n", []),
             # the same quote moved right: the HTML block goes on, and its text is prose
             ("- a\n  > - <div>\n  >   ~~~\n  >   code; y\n  >   ~~~\n", [4])):
+        assert semicolon_lines(text) == lines_, (text, semicolon_lines(text))
+    # #90: the expected lines are those of CommonMark (pandoc and GitHub agree).
+    for text, lines_ in (
+            # an item starts an HTML block, so the next line is text of that block, not
+            # a sub-item or a fence
+            ("- <v>\n  -     code;\n", [2]),
+            ("- <v>\n  ```\n  code;\n", [3]),
+            ("1. <v>\n   -     code;\n", [2]),
+            # a deeper quote does not continue the paragraph, so four columns are code
+            ("- a\n>     -     code;\n", []),
+            ("a\n>     code;\n", []),
+            # four columns, then ">", outside any item: indented code
+            (">-\n    >text;\n", []),
+            ("-\n>\n    >text;\n", []),
+            # more than four spaces after the inner marker: the tag is code, so no HTML
+            # block starts and the next line is item text
+            ("- 1.     <v>\n      text;\n", [2]),
+            ("- - 1.     <div>\n        text;\n", [2]),
+            # a quote that starts after a list marker is no deeper quote on the next line
+            ("- > a\n  >     text;\n", [2]),
+            ("> - > a\n>   >     text;\n", [2]),
+            ("- > a\n  b\n  >     text;\n", [3]),
+            # the code of an inner item leaves no paragraph open
+            ("> - 1.     <v>\n    text;\n", []),
+            ("- 1.\t\t<v>\n          text;\n", []),
+            ("- 1.     <v>\n          text;\n", []),
+            # a marker four columns past the item is a lazy line: the quote goes on
+            ("> > a\n    -\n>      code;\n", [3]),
+            ("> - a\n    - b\n>     c;\n", [3]),
+            # a quote that is indented in an item is seen, too
+            ("- a\n    > b\n  >     c;\n", [3]),
+            ("1. a\n    > b\n   >     c;\n", [3]),
+            ("> - a\n>     > b\n>   >     c;\n", [3]),
+            # an indented line in an item may open a block that the pass does not follow
+            ("- a\n    <div>\n  >     c;\n", [3]),
+            ("1. a\n    <!-- note\n   >     c;\n", [3]),
+            ("> 1. a\n    - b\n>     c\n>     d;\n", [4]),
+            (">x;\n    1.     > x;\n>     x;\n", [1, 2, 3])):
         assert semicolon_lines(text) == lines_, (text, semicolon_lines(text))
     print("selftest OK")
 
