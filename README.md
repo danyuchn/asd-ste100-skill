@@ -69,6 +69,17 @@ git clone https://github.com/danyuchn/asd-ste100-skill ~/.claude/skills/asd-ste1
 
 This clones the repo into `~/.claude/skills/`, making the skill available in every Claude Code project. Best for contributors and anyone who wants a live checkout that updates with `git pull`.
 
+### Pin a reviewed version
+
+The commands above install the latest commit. To install a version that you reviewed, clone the repo and check out that commit. Replace `<commit>` with the full commit SHA:
+
+```bash
+git clone https://github.com/danyuchn/asd-ste100-skill ~/.claude/skills/asd-ste100
+git -C ~/.claude/skills/asd-ste100 checkout --detach <commit>
+```
+
+The skill stays at that commit until you check out a different one. After installation, the skill and its linter do not download code or instructions.
+
 ## Usage
 
 Trigger with a request to simplify or clarify English text:
