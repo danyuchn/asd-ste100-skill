@@ -1957,6 +1957,9 @@ def lint(text, filename="<stdin>"):
     # the deepest quote level seen in the open paragraph, also after a list marker
     # ("- > a") or an item indent. A lazy line does not lower it.
     quote_seen = 0
+    # False when a line of the open paragraph is indented four columns or starts
+    # with "<": the pass does not follow the blocks such a line can open
+    plain = True
     # content indent of the open list item, so its indented lines are not code
     list_indent = 0
     # content indents of the items that contain the open item
@@ -2163,6 +2166,7 @@ def lint(text, filename="<stdin>"):
         was_paragraph = in_paragraph
         if not was_paragraph:
             quote_seen = 0
+            plain = True
         empty_item = blank_item
         blank_item = False
         new_paragraph = not was_paragraph or _breaks_paragraph(paragraph_depth, raw_line, list_indent)
@@ -2331,7 +2335,7 @@ def lint(text, filename="<stdin>"):
             # In a quote deeper than the open item, the indent starts after the ">".
             if indent >= (0 if depth > list_depth else list_indent) + 4:
                 # A paragraph outside a deeper quote does not go on into it.
-                deeper = depth > max(prev_depth, quote_seen)
+                deeper = plain and depth > max(prev_depth, quote_seen)
                 if not was_paragraph or deeper:
                     if deeper:
                         flush()
@@ -2396,6 +2400,7 @@ def lint(text, filename="<stdin>"):
                      or HTML_TYPE7.match(item_text) or any(start.match(item_text) for start, _ in HTML_BLOCK_KINDS))):
             unsure_list = True
         quote_seen = max(quote_seen, depth + MARKERS_AND_QUOTES.match(rest).group().count(">"))
+        plain = plain and indent < 4 and not item_text.startswith("<")
         # spaces after the last marker of an item line
         marker_gap = _indent_width(rest[len(rest[:-len(item_text) or None].rstrip()):])
         if item and in_paragraph and blank_item:
@@ -3869,6 +3874,9 @@ def selftest():
             ("- a\n    > b\n  >     c;\n", [3]),
             ("1. a\n    > b\n   >     c;\n", [3]),
             ("> - a\n>     > b\n>   >     c;\n", [3]),
+            # an indented line in an item may open a block that the pass does not follow
+            ("- a\n    <div>\n  >     c;\n", [3]),
+            ("1. a\n    <!-- note\n   >     c;\n", [3]),
             ("> 1. a\n    - b\n>     c\n>     d;\n", [4]),
             (">x;\n    1.     > x;\n>     x;\n", [1, 2, 3])):
         assert semicolon_lines(text) == lines_, (text, semicolon_lines(text))
