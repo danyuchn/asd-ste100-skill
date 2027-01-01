@@ -1955,7 +1955,7 @@ def lint(text, filename="<stdin>"):
     html_depth = 0
     in_paragraph = False
     # the deepest quote level seen in the open paragraph, also after a list marker
-    # ("- > a"). A lazy line does not lower it.
+    # ("- > a") or an item indent. A lazy line does not lower it.
     quote_seen = 0
     # content indent of the open list item, so its indented lines are not code
     list_indent = 0
@@ -2395,8 +2395,7 @@ def lint(text, filename="<stdin>"):
                 and (depth > list_depth or item_text.startswith(">") or NO_PARAGRAPH.match(item_text)
                      or HTML_TYPE7.match(item_text) or any(start.match(item_text) for start, _ in HTML_BLOCK_KINDS))):
             unsure_list = True
-        marker_quotes = MARKERS_AND_QUOTES.match(rest).group().count(">") if item else 0
-        quote_seen = max(quote_seen, depth + marker_quotes)
+        quote_seen = max(quote_seen, depth + MARKERS_AND_QUOTES.match(rest).group().count(">"))
         # spaces after the last marker of an item line
         marker_gap = _indent_width(rest[len(rest[:-len(item_text) or None].rstrip()):])
         if item and in_paragraph and blank_item:
@@ -3866,6 +3865,10 @@ def selftest():
             # a marker four columns past the item is a lazy line: the quote goes on
             ("> > a\n    -\n>      code;\n", [3]),
             ("> - a\n    - b\n>     c;\n", [3]),
+            # a quote that is indented in an item is seen, too
+            ("- a\n    > b\n  >     c;\n", [3]),
+            ("1. a\n    > b\n   >     c;\n", [3]),
+            ("> - a\n>     > b\n>   >     c;\n", [3]),
             ("> 1. a\n    - b\n>     c\n>     d;\n", [4]),
             (">x;\n    1.     > x;\n>     x;\n", [1, 2, 3])):
         assert semicolon_lines(text) == lines_, (text, semicolon_lines(text))
